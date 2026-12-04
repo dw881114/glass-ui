@@ -151,7 +151,7 @@ window.GLASS_UI_CONFIG = {
 
 ## 更新记录
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **1.2.1**。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **1.2.3**。
 
 ## 许可
 

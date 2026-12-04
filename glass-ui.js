@@ -1901,9 +1901,31 @@ ${P} hui-view-container {
   // 高度比胶囊高 pressGrowExtraHeight（格子本身比胶囊矮 2*inset，所以上下要多摊一点）
   const GROW_H = CONFIG.dock.height + (CONFIG.dock.pressGrowExtraHeight || 0);
   const GROW_H_OFF = Math.max(0, (GROW_H - tabHeight) / 2);
+  // 高亮块放大 / 缩小的默认过渡（与创建时写的一致，收尾后要还原）
+  const FILL_GROW_TRANSITION = `left ${GROW_MS}ms cubic-bezier(.32,.72,0,1), right ${GROW_MS}ms cubic-bezier(.32,.72,0,1), top ${GROW_MS}ms cubic-bezier(.32,.72,0,1), bottom ${GROW_MS}ms cubic-bezier(.32,.72,0,1)`;
+  const COVER_FADE_TRANSITION = `opacity ${GROW_MS}ms cubic-bezier(.32,.72,0,1)`;
+  // 点按玻璃到位后收尾：缩回高亮块大小的速率（越小越快）
+  const TAP_LENS_OUT_MS = 360;
+  // 到位前提前开始收缩，让「移动」和「缩小」有一段交错
+  const TAP_LENS_SHRINK_OVERLAP = 200;
+  // 提前收缩还要满足「离目标足够近」：距离越长，同样的时间百分比剩下的像素越多，
+  // 收紧到 1.5px 可以避免长距离时看着还没到边上就开始缩。
+  const TAP_LENS_SHRINK_NEAR_PX = 1.5;
+  const TAP_LENS_OUT_EASE = "cubic-bezier(.22,.61,.36,1)";
+  // 收尾时高亮块的强调色要和玻璃交叉淡入（而不是瞬间出现），
+  // 否则玻璃还在移动 / 拉伸时，纯色块会从玻璃边缘“跳”出来。
+  const FILL_TAP_OUT_TRANSITION = `left ${TAP_LENS_OUT_MS}ms ${TAP_LENS_OUT_EASE}, right ${TAP_LENS_OUT_MS}ms ${TAP_LENS_OUT_EASE}, top ${TAP_LENS_OUT_MS}ms ${TAP_LENS_OUT_EASE}, bottom ${TAP_LENS_OUT_MS}ms ${TAP_LENS_OUT_EASE}, background-color ${TAP_LENS_OUT_MS}ms ease-out, -webkit-backdrop-filter ${TAP_LENS_OUT_MS}ms ease-out, backdrop-filter ${TAP_LENS_OUT_MS}ms ease-out`;
+  const COVER_TAP_OUT_TRANSITION = `opacity ${TAP_LENS_OUT_MS - 40}ms ease-out 40ms`;
+  // 松手收回：玻璃和纯色块同速交叉过渡（高亮块缩回 + 强调色 / 磨砂渐入）
+  const FILL_RELEASE_TRANSITION = `left ${GROW_MS}ms cubic-bezier(.32,.72,0,1), right ${GROW_MS}ms cubic-bezier(.32,.72,0,1), top ${GROW_MS}ms cubic-bezier(.32,.72,0,1), bottom ${GROW_MS}ms cubic-bezier(.32,.72,0,1), background-color ${GROW_MS}ms ease-out, -webkit-backdrop-filter ${GROW_MS}ms ease-out, backdrop-filter ${GROW_MS}ms ease-out`;
   const IND_TRANSITION = reduceMotion
     ? "none"
     : `transform ${MOVE_MS}ms cubic-bezier(.32,.72,0,1), width .18s ease, height .18s ease`;
+  // 点按切换的横向移动比拖动吸附再慢 30%（486 / 0.7 ≈ 694ms）
+  const MOVE_MS_TAP = Math.round(MOVE_MS / 0.7);
+  const IND_TRANSITION_TAP = reduceMotion
+    ? "none"
+    : `transform ${MOVE_MS_TAP}ms cubic-bezier(.32,.72,0,1), width .18s ease, height .18s ease`;
 
   // 按住 / 拖动时高亮块变大（高了 5px、左右各宽 10px），底色 / 透明度不变
   // ==========================================================================
@@ -2008,20 +2030,38 @@ uniform vec2 u_capsuleHalfPx;
 uniform vec2 u_capsuleScale;
 uniform vec2 u_baseHalfPx;
 uniform float u_baseRadiusPx;
+// 运动方向：1 = 前端在 +x，-1 = 前端在 -x。
+uniform float u_frontSign;
 uniform float u_ssaa;
 float sdRoundBox(vec2 p, vec2 halfSize, float r) {
   r = clamp(r, 0.0, min(halfSize.x, halfSize.y));
   vec2 q = abs(p) - (halfSize - vec2(r));
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
-// 形变后的胶囊 = 未形变胶囊按 (sx, sy) 缩放。
-// 把点变换回未形变空间求 SDF，再按缩放比换算回当前空间：
-// 任意水平距离按 sx 缩放、任意垂直距离按 sy 缩放（圆角因此变成椭圆角）。
+// 形变：后端保持原来的椭圆端（按 sx / sy 拉伸、压扁）；
+// 前端（运动方向）用跟随形变高度的正圆端，圆角不会被水平拉扁。
+float sdBox2(vec2 p, vec2 b) {
+  vec2 q = abs(p) - b;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+}
 float lensDist(vec2 p) {
   vec2 scale = max(u_capsuleScale, vec2(1e-3));
-  vec2 ps = p / scale;
-  float d = sdRoundBox(ps, u_baseHalfPx, u_baseRadiusPx);
-  return d * min(scale.x, scale.y);
+  float hx = max(1.0, u_capsuleHalfPx.x);
+  float hy = max(1.0, u_capsuleHalfPx.y);
+  float dir = u_frontSign >= 0.0 ? 1.0 : -1.0;
+  float capR = max(1.0, u_baseRadiusPx * scale.y);
+  float rearRx = max(1.0, u_baseRadiusPx * scale.x);
+  // 前端正圆端
+  vec2 frontC = vec2(dir * (hx - capR), 0.0);
+  float dFront = length(p - frontC) - capR;
+  // 后端椭圆端（原来的形变逻辑）
+  vec2 rearC = vec2(-dir * (hx - rearRx), 0.0);
+  vec2 ep = vec2((p.x - rearC.x) / rearRx, p.y / capR);
+  float dRear = (length(ep) - 1.0) * min(rearRx, capR);
+  // 中间直边：上下高度跟随形变
+  vec2 bodyC = vec2((frontC.x + rearC.x) * 0.5, 0.0);
+  float dBody = sdBox2(p - bodyC, vec2(abs(frontC.x - rearC.x) * 0.5, hy));
+  return min(min(dFront, dRear), dBody);
 }
 vec2 lensNormal(vec2 p) {
   float e = 0.5;
@@ -2267,6 +2307,7 @@ void main() {
       cCapsuleScale: uniform(compose, "u_capsuleScale"),
       cBaseHalf: uniform(compose, "u_baseHalfPx"),
       cBaseRadius: uniform(compose, "u_baseRadiusPx"),
+      cFrontSign: uniform(compose, "u_frontSign"),
       cRimTop: uniform(compose, "u_rimTop"),
       cRimBottom: uniform(compose, "u_rimBottom"),
       cRimAlpha: uniform(compose, "u_rimAlpha"),
@@ -2420,6 +2461,7 @@ void main() {
       gl.uniform2f(u.cCapsuleScale, p.capsuleScaleX, p.capsuleScaleY);
       gl.uniform2f(u.cBaseHalf, p.baseHalfW * dpr, p.baseHalfH * dpr);
       gl.uniform1f(u.cBaseRadius, p.baseRadius * dpr);
+      gl.uniform1f(u.cFrontSign, p.frontSign >= 0 ? 1 : -1);
       gl.uniform2f(
         u.cForegroundTopLeft,
         p.foregroundCapsuleLeft * dpr,
@@ -2483,6 +2525,9 @@ void main() {
   let glassTexture = null;
   // 点按过渡用的纯色纹理（与真实快照区分开）
   let glassFlatTexture = null;
+  // 当前已上传到 GL 的纹理 / 外壳，避免重复上传
+  let glassBoundImage = null;
+  let glassBoundShell = null;
   let glassActive = false;
   let glassBusy = false;
   let glassOverlayBusy = false;
@@ -2530,9 +2575,11 @@ void main() {
     returnMs: 200, // 松手回弹时长（几何直出后仅作参考）
     // 点按切页专用：正常点一下的加速度远小于拖动，单独放宽门槛，
     // 让「一格」的位移也能拉到最大拉伸幅度。
-    tapAccelFull: 900,
-    tapVelGate: 40,
-    tapVelGateFull: 120,
+    // （点按的横向移动比拖动慢 30%，这里的门槛按 694ms 的曲线校准）
+    tapAccelDead: 200,
+    tapAccelFull: 600,
+    tapVelGate: 28,
+    tapVelGateFull: 84,
     tapOutputSmooth: 0.5,
   };
   let lensSquash = 0;
@@ -2545,12 +2592,12 @@ void main() {
   let lensSquashPrevVX = 0;
   let lensSquashSpeedRef = 0;
   let lensSquashRaf = 0;
-  let lensDirBaseLeft = null;
-  let lensDirBaseRight = null;
-  let lensDirCenter = null;
-  let lensDirPrev = 0;
-  let lensLastLeft = 0;
-  let lensLastRight = 0;
+  // 横向前导边锚点的平滑偏移（方向翻转时用，避免边界跳变）
+  let lensOffLeft = 0;
+  let lensOffRight = 0;
+  let lensAnchorDir = 0;
+  let lensEdgeLeft = null;
+  let lensEdgeRight = null;
   let glassScale = 1;
   let glassRootRect = null;
   let glassTextureKey = "";
@@ -2648,8 +2695,8 @@ void main() {
     canvas.style.cssText = [
       "position:fixed", "left:-10000px", "top:-10000px",
       "width:1px", "height:1px", "opacity:0",
-      "border-radius:0px", "pointer-events:none",
-      "z-index:2147483000", `transition:opacity ${GROW_MS}ms cubic-bezier(.32,.72,0,1)`,
+      "border-radius:0px", "pointer-events:none", "will-change:transform",
+      "z-index:2147483000", `transition:${COVER_FADE_TRANSITION}`,
     ].join(";");
     document.body.appendChild(canvas);
     glassCover = canvas;
@@ -2662,8 +2709,9 @@ void main() {
       "position:fixed", "left:-10000px", "top:-10000px",
       "width:1px", "height:1px", "opacity:0",
       "border-radius:999px", "pointer-events:none",
+      "transform-origin:0 0", "will-change:transform",
       "z-index:2147482999",
-      `transition:opacity ${GROW_MS}ms cubic-bezier(.32,.72,0,1)`,
+      `transition:${COVER_FADE_TRANSITION}`,
     ].join(";");
     document.body.appendChild(shadow);
     glassShadow = shadow;
@@ -2892,7 +2940,9 @@ void main() {
         return;
       }
       glassRenderer.setImage(tex);
+      glassBoundImage = tex;
       glassRenderer.setShell(shellLayer.canvas);
+      glassBoundShell = shellLayer.canvas;
       glassShellCanvas = shellLayer.canvas;
       // Keep the sampling origin paired with the texture actually bound to GL.
       // Keep the sampling origin paired with the texture actually bound to GL.
@@ -3242,9 +3292,11 @@ void main() {
     lensSquashAX += (ax - lensSquashAX) * (1 - Math.exp(-dt / cfg.accelSmoothMs));
 
     const along = lensSquashAX * lensSquashDir;
-    const dead = cfg.accelDead;
-    // 点按切页：用更灵敏的满量程 / 速度门槛 / 输出速率，
-    // 让正常点一下（一格）就能达到最大拉伸幅度。
+    // 点按切页：用更灵敏的死区 / 满量程 / 速度门槛 / 输出速率，
+    // 让正常点一下（一格）也能达到最大拉伸幅度。
+    const dead = tapLensActive
+      ? (cfg.tapAccelDead ?? cfg.accelDead)
+      : cfg.accelDead;
     const full = Math.max(dead + 1, tapLensActive ? (cfg.tapAccelFull ?? cfg.accelFull) : cfg.accelFull);
     const mag = Math.abs(along);
     const norm = mag <= dead ? 0 : Math.min(1, (mag - dead) / (full - dead));
@@ -3283,13 +3335,17 @@ void main() {
       Math.min(64, lensSquashLastTick ? t - lensSquashLastTick : 16)
     );
     lensSquashLastTick = t;
-    // 点按过渡：用高亮块的实际位移驱动速度 / 加速度
+    let frameFillRect = null;
+    let frameHostRect = null;
+    // 点按过渡：每帧只做一次布局读取，后续裁切和渲染共用同一份矩形
     if (tapLensActive && !dragState && indicator && indicator.isConnected) {
       const fill = indicator.firstElementChild;
-      if (fill) {
-        const r = fill.getBoundingClientRect();
-        updateLensSquash(r.left + r.width / 2, t);
-        tapLensObserve(r.left, t);
+      const host = indicator.parentElement;
+      if (fill && host) {
+        frameFillRect = fill.getBoundingClientRect();
+        frameHostRect = host.getBoundingClientRect();
+        updateLensSquash(frameFillRect.left + frameFillRect.width / 2, t);
+        tapLensObserve(frameFillRect.left, t);
       }
     }
     // 没有新的 pointermove = 手指停住或被挡住：速度按指数衰减，产生真实的减速
@@ -3297,12 +3353,36 @@ void main() {
       lensSquashVX *= Math.exp(-dt / cfg.stopMs);
     }
     applyLensSquashDynamics(dt);
-    if (glassActive && !tapLensFading) renderGlassCover();
+    // 收尾（缩回 + 淡出）期间也要继续渲染，让镜片跟着高亮块一起缩小
+    if (glassActive) {
+      if (
+        tapLensTabs &&
+        tapLensTabs[0] &&
+        !tapLensTabs[0].isConnected &&
+        tapLensParts &&
+        tapLensParts.tg
+      ) {
+        tapLensTabs = dockTabs(tapLensParts.tg);
+      }
+      if (frameFillRect && frameHostRect && tapLensTabs && tapLensTabs.length) {
+        syncTint(tapLensTabs, {
+          x: frameFillRect.left - frameHostRect.left,
+          w: frameFillRect.width,
+          rad: frameFillRect.height / 2,
+        });
+      }
+      renderGlassCover(frameFillRect || undefined);
+    }
     lensSquashRaf = requestAnimationFrame(lensSquashTick);
   }
 
   function startLensSquash() {
-    lensDirCenter = null;
+    endLensSeal();
+    lensOffLeft = 0;
+    lensOffRight = 0;
+    lensAnchorDir = 0;
+    lensEdgeLeft = null;
+    lensEdgeRight = null;
     lensSquashSpeedRef = 0;
     lensSquashPrevVX = 0;
     lensSquashLastTick = 0;
@@ -3332,6 +3412,56 @@ void main() {
     lensSquashRaf = requestAnimationFrame(decay);
   }
 
+  // ---- 玻璃 → 纯色块：几何贴合 + 淡出 -------------------------------------
+  // 玻璃回到纯色块时，如果镜片还带着拉伸/压缩，边缘和纯色块会对不上。
+  // 用同一段时间把镜片几何收敛到高亮块本身，并让强调色 / 磨砂一起淡入淡出。
+  let lensSealAt = 0;
+  let lensSealMs = 0;
+  let lensSealKeepGlass = false;
+  let lensSealRaf = 0;
+  // 收缩开始时冻结的形变形状（sx / sy / 方向），收缩期间只缩小、不再变形
+  let lensSealSx = 1;
+  let lensSealSy = 1;
+  let lensSealDir = 1;
+
+  function startLensSeal(ms, keepGlass) {
+    lensSealAt = performance.now();
+    lensSealMs = Math.max(1, ms);
+    lensSealKeepGlass = !!keepGlass;
+    const shape = lensSquashFactors();
+    lensSealSx = shape.sx;
+    lensSealSy = shape.sy;
+    lensSealDir = lensSquashDir;
+    // 点按收尾有镜片自己的帧循环；松手收尾没有，需要单独驱动到淡出结束
+    if (lensSealKeepGlass && !lensSealRaf) {
+      lensSealRaf = requestAnimationFrame(lensSealTick);
+    }
+  }
+
+  function endLensSeal() {
+    lensSealAt = 0;
+    lensSealMs = 0;
+    lensSealKeepGlass = false;
+    lensSealSx = 1;
+    lensSealSy = 1;
+    lensSealDir = 1;
+    if (lensSealRaf) cancelAnimationFrame(lensSealRaf);
+    lensSealRaf = 0;
+  }
+
+  function lensSealTick(t) {
+    lensSealRaf = 0;
+    if (!lensSealAt) return;
+    if (glassActive && indicator && indicator.isConnected) renderGlassCover();
+    if (t - lensSealAt >= lensSealMs + 40) {
+      const keep = lensSealKeepGlass;
+      endLensSeal();
+      if (keep && !dragState && !tapLensActive) glassActive = false;
+      return;
+    }
+    lensSealRaf = requestAnimationFrame(lensSealTick);
+  }
+
   // ---- 点按切换 tab：高亮块滑动时临时变成玻璃 --------------------------------
   // 点其它图标 → 高亮块开始 CSS 位移时接管成玻璃；位移停稳、形变回弹后淡回强调色。
   let tapLensActive = false;
@@ -3345,20 +3475,18 @@ void main() {
   let tapLensMoved = false;
   let tapLensBounds = null;
   let tapLensParts = null;
+  let tapLensTabs = null;
+  let tapLensStartedAt = 0;
+  let tapLensTargetLeft = null;
   // 点按开始前缓存下来的真实快照（长按放大时直接复用）
   let tapLensSaved = null;
-  // 点按玻璃比静止高亮块大多少（整体尺寸，含宽高）
-  const TAP_LENS_GROW = 0.05;
-
-  function tapLensGrowOffsets() {
-    if (!indicator) return { x: 0, y: 0 };
-    const w = indicator.offsetWidth || 0;
-    const h = indicator.offsetHeight || 0;
-    return { x: (w * TAP_LENS_GROW) / 2, y: (h * TAP_LENS_GROW) / 2 };
-  }
+  // 纯色遮罩纹理 / 外壳的缓存（同页面同布局复用）
+  let tapFlatCache = null;
 
   function beginTapLens() {
     if (!indicator || !indicator.isConnected) return;
+    // 上一次松手的玻璃淡出还没结束：立刻停止，避免把旧进度带进这次点按
+    endLensSeal();
     // 已经在拖着走了：交给拖动的放大逻辑
     if (dragState && dragState.grown) return;
     const fill = indicator.firstElementChild;
@@ -3372,44 +3500,65 @@ void main() {
     tapLensMoved = false;
     tapLensBounds = null;
     glassActive = true;
+    endLensSeal();
     // WebGL 就绪前先用 CSS 磨砂兜底，和按住时的回退一致
     fill.style.setProperty("background", "transparent");
     fill.style.setProperty("-webkit-backdrop-filter", "blur(6px) saturate(1.85) brightness(1.1)");
     fill.style.setProperty("backdrop-filter", "blur(6px) saturate(1.85) brightness(1.1)");
-    // 点按时的玻璃只比静止块大 5%（不套用拖动的放大尺寸）
-    const grow = tapLensGrowOffsets();
-    fill.style.left = `-${grow.x}px`;
-    fill.style.right = `-${grow.x}px`;
-    fill.style.top = `-${grow.y}px`;
-    fill.style.bottom = `-${grow.y}px`;
+    // 点按玻璃与长按 / 拖动使用同一套放大尺寸
+    fill.style.transition = FILL_GROW_TRANSITION;
+    fill.style.left = `-${GROW_W}px`;
+    fill.style.right = `-${GROW_W}px`;
+    fill.style.top = `-${GROW_H_OFF}px`;
+    fill.style.bottom = `-${GROW_H_OFF}px`;
+    if (glassCover) glassCover.style.transition = COVER_FADE_TRANSITION;
+    if (glassShadow) glassShadow.style.transition = COVER_FADE_TRANSITION;
     showTapLensFlat();
     tapLensParts = getGlassParts();
+    tapLensTabs = tapLensParts.tg ? dockTabs(tapLensParts.tg) : null;
+    tapLensStartedAt = performance.now();
+    // 目标位置：从刚写入的 transform 解析，用于判断“快到目的地了”
+    const tm = (indicator.style.transform || "").match(/translate\(([-\d.]+)px/);
+    const host = indicator.parentElement;
+    tapLensTargetLeft =
+      tm && host
+        ? host.getBoundingClientRect().left + Number(tm[1]) - GROW_W
+        : null;
     startLensSquash();
     // 兜底：无论动画多慢，1.6s 后一定收尾
     tapLensTimer = setTimeout(beginTapLensFade, 1600);
   }
 
-  // 到位并停止回弹 → 玻璃淡出、强调色块淡入
+  // 到位并停止回弹 → 玻璃缩回高亮块大小并淡出
   function beginTapLensFade() {
     if (!tapLensActive || tapLensFading) return;
     clearTimeout(tapLensTimer);
     tapLensFading = true;
+    startLensSeal(TAP_LENS_OUT_MS, false);
     const fill = indicator && indicator.firstElementChild;
-    // 先把玻璃底下的高亮块恢复成强调色，再让画布淡出
+    // 高亮块从透明淡入强调色、磨砂逐渐撤掉（都和玻璃淡出交叉进行），
+    // 避免切换瞬间纯色块或清晰/模糊的突变。
     if (fill) {
+      // 用更长、更柔的曲线缩回高亮块（画布会继续逐帧跟随它缩小）
+      fill.style.transition = FILL_TAP_OUT_TRANSITION;
       fill.style.setProperty("background", "var(--g-lens-bg)");
       fill.style.setProperty("-webkit-backdrop-filter", "none");
       fill.style.setProperty("backdrop-filter", "none");
-      // 缩回正常高亮块大小（和淡出同时进行）
       fill.style.left = "0px";
       fill.style.right = "0px";
       fill.style.top = "0px";
       fill.style.bottom = "0px";
     }
-    // 画布自带 opacity 过渡（GROW_MS），交给 CSS 淡出，和松手时一致
-    if (glassCover) glassCover.style.opacity = "0";
-    if (glassShadow) glassShadow.style.opacity = "0";
-    tapLensTimer = setTimeout(finishTapLens, GROW_MS + 40);
+    // 画布比收缩稍晚一点开始淡出，避免“先消失再缩小”的突兀感
+    if (glassCover) {
+      glassCover.style.transition = COVER_TAP_OUT_TRANSITION;
+      glassCover.style.opacity = "0";
+    }
+    if (glassShadow) {
+      glassShadow.style.transition = COVER_TAP_OUT_TRANSITION;
+      glassShadow.style.opacity = "0";
+    }
+    tapLensTimer = setTimeout(finishTapLens, TAP_LENS_OUT_MS + 40);
   }
 
   function finishTapLens() {
@@ -3417,6 +3566,9 @@ void main() {
     tapLensFading = false;
     tapLensBounds = null;
     tapLensParts = null;
+    tapLensTabs = null;
+    tapLensTargetLeft = null;
+    endLensSeal();
     clearTimeout(tapLensTimer);
     glassActive = false;
     stopLensSquash();
@@ -3431,11 +3583,14 @@ void main() {
       fill.style.right = "0px";
       fill.style.top = "0px";
       fill.style.bottom = "0px";
+      fill.style.transition = FILL_GROW_TRANSITION;
     }
+    if (glassCover) glassCover.style.transition = COVER_FADE_TRANSITION;
+    if (glassShadow) glassShadow.style.transition = COVER_FADE_TRANSITION;
     if (glassDeferredCapture) {
       glassDeferredCapture = false;
-      // 过渡一结束就补拍（手指在底栏上也允许）
-      scheduleGlassCapture(0, true);
+      // 动画结束后再补拍，避开收尾和 HA 渲染新视图的高峰（手机上尤其明显）
+      scheduleGlassCapture(450, true);
     }
   }
 
@@ -3452,6 +3607,9 @@ void main() {
     tapLensFading = false;
     tapLensBounds = null;
     tapLensParts = null;
+    tapLensTabs = null;
+    tapLensTargetLeft = null;
+    endLensSeal();
     clearTimeout(tapLensTimer);
     glassActive = false;
     if (glassCover) glassCover.style.opacity = "0";
@@ -3465,12 +3623,29 @@ void main() {
       fill.style.right = "0px";
       fill.style.top = "0px";
       fill.style.bottom = "0px";
+      fill.style.transition = FILL_GROW_TRANSITION;
     }
+    if (glassCover) glassCover.style.transition = COVER_FADE_TRANSITION;
+    if (glassShadow) glassShadow.style.transition = COVER_FADE_TRANSITION;
   }
 
-  // 每帧检查：确认真的开始移动 → 停稳 + 挤压回弹到接近 0 → 开始淡出
+  // 每帧检查：到位前提前收缩（和移动交错），或停稳 + 回弹后收尾
   function tapLensObserve(left, t) {
     if (!tapLensActive || tapLensFading) return;
+    // 到位前就开始缩小：时间上预留 200ms，同时确认已经接近目标位置，
+    // 避免页面卡顿时“还没走到就提前缩小”。
+    if (tapLensStartedAt && !reduceMotion) {
+      const elapsed = t - tapLensStartedAt;
+      const remaining =
+        tapLensTargetLeft === null ? 0 : Math.abs(left - tapLensTargetLeft);
+      if (
+        elapsed >= MOVE_MS_TAP - TAP_LENS_SHRINK_OVERLAP &&
+        remaining <= TAP_LENS_SHRINK_NEAR_PX
+      ) {
+        beginTapLensFade();
+        return;
+      }
+    }
     if (tapLensStartLeft === null) tapLensStartLeft = left;
     if (!tapLensMoved) {
       if (Math.abs(left - tapLensStartLeft) > 3) {
@@ -3557,7 +3732,7 @@ void main() {
     return glassFilterCacheValue;
   }
 
-  function renderGlassCover() {
+  function renderGlassCover(fillRectOverride) {
     if (!glassActive || !glassCover || !glassRenderer || !glassTexture) return;
     // 点按过渡期间缓存 DOM 节点，别每帧都重新遍历 shadow root
     let root;
@@ -3585,22 +3760,28 @@ void main() {
     // 遮罩打开期间如果页面已经切换（例如拖动切页），旧纹理属于上一页，
     // 继续绘制会露出旧页面内容：改成“页面底色占位”的玻璃，并重新抓拍。
     // 点按过渡本来就不使用截图纹理，跳过这层判断（也省掉每帧的 getBoundingClientRect）。
-    if (!tapLensActive && glassTextureKey && getGlassKey(root, vc) !== glassTextureKey) {
+    if (!tapLensActive && !lensSealAt && glassTextureKey && getGlassKey(root, vc) !== glassTextureKey) {
       scheduleGlassCapture(0, true);
       // 按住 / 拖动时页面已经换了：不显示别的页面，也不铺纯色占位，
       // 退回实时磨砂（真实模糊背景），等新快照落地再显示玻璃。
       hideGlassCover();
       return;
     }
-    const r = fill.getBoundingClientRect();
+    const r = fillRectOverride || fill.getBoundingClientRect();
     if (r.width < 4 || r.height < 4) return;
     // The texture is captured from hui-view-container, whose content height can
     // exceed hui-root while scrolling. Sampling must use that same coordinate
     // space or the lens shows unrelated cards instead of the dock layer.
     const textureRect = glassRootRect || vc.getBoundingClientRect();
     // 胶囊按形变后的尺寸绘制；画布保留余量，内容（背景/底栏/图标）都按真实坐标采样。
-    const { s, sx, sy, maxY } = lensSquashFactors();
-    const dockRect = tg ? tg.getBoundingClientRect() : null;
+    const { sx: liveSx, sy: liveSy, maxY } = lensSquashFactors();
+    // 点按收缩期间冻结开始那一刻的形状：只跟随高亮块缩小，不再继续回弹/变形
+    const shapeFrozen = lensSealAt && tapLensFading;
+    const sx = shapeFrozen ? lensSealSx : liveSx;
+    const sy = shapeFrozen ? lensSealSy : liveSy;
+    const dir = shapeFrozen ? lensSealDir : lensSquashDir;
+    const dockRect =
+      tg && !(tapLensActive && tapLensBounds) ? tg.getBoundingClientRect() : null;
     // 拉伸边界 = 遮罩停在最左/最右 tab 时的左右边缘（含按住放大的外扩量）
     // 点按过渡期间底栏不会动：算一次缓存起来，省掉每帧多次 rect 读取。
     let boundLeft;
@@ -3621,33 +3802,41 @@ void main() {
       }
       if (tapLensActive) tapLensBounds = { left: boundLeft, right: boundRight };
     }
-    // 横向：形变中心 = 运动方向的前沿（左移用左边缘，右移用右边缘），
-    // 长度变化全部由另一侧承担；方向翻转时用当前胶囊边界重新起步，避免跳位。
+    // 横向：形变锚点 = 运动方向的前沿（左移用左边缘，右移用右边缘），
+    // 长度变化全部由另一侧承担。每帧都以当前胶囊边界为基准：
+    // 收缩 / 慢速时基准不会过期，遮罩边界始终连续变化，不会跳。
     const desiredW = Math.max(8, r.width * sx);
-    const cx = r.left + r.width / 2;
-    const neutral = Math.abs(s) < 0.02;
-    if (lensDirCenter === null || Math.abs(cx - lensDirCenter) > 2 || neutral) {
-      lensDirBaseLeft = r.left;
-      lensDirBaseRight = r.left + r.width;
-      lensDirCenter = cx;
-      lensDirPrev = lensSquashDir;
-    } else if (lensDirPrev !== lensSquashDir) {
-      // 方向变了：以“变向瞬间”的胶囊左右边界作为新的初始位置
-      if (lensLastRight - lensLastLeft > 1) {
-        lensDirBaseLeft = lensLastLeft;
-        lensDirBaseRight = lensLastRight;
-      }
-      lensDirPrev = lensSquashDir;
-    }
-    let lensLeft;
-    let lensRight;
-    if (lensSquashDir < 0) {
-      lensLeft = lensDirBaseLeft;
-      lensRight = lensLeft + desiredW;
+    const leadLeft = r.left;
+    const leadRight = r.left + r.width;
+    // 标准锚点几何：前导边固定在运动方向的边缘，宽度变化全由另一侧承担。
+    let baseLeft;
+    let baseRight;
+    if (dir < 0) {
+      baseLeft = leadLeft;
+      baseRight = baseLeft + desiredW;
     } else {
-      lensRight = lensDirBaseRight;
-      lensLeft = lensRight - desiredW;
+      baseRight = leadRight;
+      baseLeft = baseRight - desiredW;
     }
+    // 方向翻转时左右锚点会互换：用两个边界各自的偏移把上一帧的镜片边界接住，
+    // 再逐帧衰减到标准几何，保证两侧都连续。
+    if (dir !== lensAnchorDir) {
+      if (lensAnchorDir !== 0 && lensEdgeLeft !== null) {
+        lensOffLeft = lensEdgeLeft - baseLeft;
+        lensOffRight = lensEdgeRight - baseRight;
+      } else {
+        lensOffLeft = 0;
+        lensOffRight = 0;
+      }
+      lensAnchorDir = dir;
+    } else if (lensOffLeft !== 0 || lensOffRight !== 0) {
+      lensOffLeft *= 0.8;
+      lensOffRight *= 0.8;
+      if (Math.abs(lensOffLeft) < 0.5) lensOffLeft = 0;
+      if (Math.abs(lensOffRight) < 0.5) lensOffRight = 0;
+    }
+    let lensLeft = baseLeft + lensOffLeft;
+    let lensRight = baseRight + lensOffRight;
     if (lensLeft < boundLeft) {
       lensLeft = boundLeft;
       lensRight = lensLeft + desiredW;
@@ -3659,33 +3848,69 @@ void main() {
     lensLeft = Math.max(boundLeft, lensLeft);
     lensRight = Math.min(boundRight, lensRight);
     if (lensRight - lensLeft < 8) lensRight = lensLeft + 8;
-    const lensW = lensRight - lensLeft;
-    lensLastLeft = lensLeft;
-    lensLastRight = lensRight;
+    let lensW = lensRight - lensLeft;
+    let lensH = Math.max(8, r.height * sy);
+    let lensTop = r.top + (r.height - lensH) / 2;
+    // 收尾时镜片几何逐渐收敛到高亮块本身，保证纯色块始终被玻璃盖住；
+    // k 和淡出共用同一段时间，避免切换瞬间边缘错位。
+    if (lensSealAt) {
+      const k = Math.min(
+        1,
+        Math.max(0, (performance.now() - lensSealAt) / lensSealMs)
+      );
+      const growW = Math.max(0, r.width - lensW) * k;
+      if (growW > 0) {
+        lensW += growW;
+        if (dir < 0) lensRight += growW;
+        else lensLeft -= growW;
+      }
+      const growH = Math.max(0, r.height - lensH) * k;
+      if (growH > 0) {
+        lensH += growH;
+        lensTop -= growH / 2;
+      }
+    }
+    lensEdgeLeft = lensLeft;
+    lensEdgeRight = lensRight;
     // 竖向只跟加速度挂钩，不受边界影响
-    const lensH = Math.max(8, r.height * sy);
-    const lensTop = r.top + (r.height - lensH) / 2;
-    // 画布横向覆盖到边界（含 10px 外延），纵向留出高度变化的余量。
+    // 画布只覆盖镜片附近的区域（随镜片移动、尺寸固定），
+    // 像素量从整条底栏降到镜片宽度附近，手机上 GPU 压力小很多。
     const marginY = r.height * maxY;
-    const canvasLeft = boundLeft;
-    const canvasW = boundRight - boundLeft;
+    const canvasW = Math.ceil(Math.max(140, lensW * 1.4 + 28) / 32) * 32;
+    const canvasLeft = (lensLeft + lensRight) / 2 - canvasW / 2;
     const canvasTop = r.top - marginY;
     // 高度量化到 8px 网格：点按放大只让 r 变化几 px，避免每帧重建绘制缓冲
     const canvasH = Math.ceil((r.height + marginY * 2) / 8) * 8;
-    glassCover.style.left = `${canvasLeft}px`;
-    glassCover.style.top = `${canvasTop}px`;
-    glassCover.style.width = `${canvasW}px`;
-    glassCover.style.height = `${canvasH}px`;
-    // 跟随胶囊的投影（遮罩是不透明画布，底栏自身阴影被盖住了）。
+    // 用 transform 移动画布（合成层，不触发布局）；宽度 32px 量化后基本不变
+    if (glassCover.style.left !== "0px") glassCover.style.left = "0px";
+    if (glassCover.style.top !== "0px") glassCover.style.top = "0px";
+    const coverTransform = `translate3d(${canvasLeft}px, ${canvasTop}px, 0)`;
+    if (glassCover.style.transform !== coverTransform) {
+      glassCover.style.transform = coverTransform;
+    }
+    const coverW = `${canvasW}px`;
+    const coverH = `${canvasH}px`;
+    if (glassCover.style.width !== coverW) glassCover.style.width = coverW;
+    if (glassCover.style.height !== coverH) glassCover.style.height = coverH;
+    // 跟随胶囊的投影：固定基础尺寸 + transform scale，避免每帧改宽高/圆角导致重绘
     if (glassShadow) {
-      glassShadow.style.left = `${lensLeft}px`;
-      glassShadow.style.top = `${lensTop}px`;
-      glassShadow.style.width = `${lensW}px`;
-      glassShadow.style.height = `${lensH}px`;
-      const baseR = Math.min(r.width, r.height) / 2;
-      const rx = Math.max(0, Math.min(baseR * (lensW / r.width), lensW / 2));
-      const ry = Math.max(0, Math.min(baseR * (lensH / r.height), lensH / 2));
-      glassShadow.style.borderRadius = `${rx}px / ${ry}px`;
+      const baseW = Math.max(1, r.width);
+      const baseH = Math.max(1, r.height);
+      const shW = `${baseW}px`;
+      const shH = `${baseH}px`;
+      if (glassShadow.style.width !== shW) glassShadow.style.width = shW;
+      if (glassShadow.style.height !== shH) glassShadow.style.height = shH;
+      const baseR = Math.min(baseW, baseH) / 2;
+      const shR = `${baseR}px`;
+      if (glassShadow.style.borderRadius !== shR) glassShadow.style.borderRadius = shR;
+      const shTransform = `translate3d(${lensLeft}px, ${lensTop}px, 0) scale(${
+        lensW / baseW
+      }, ${lensH / baseH})`;
+      if (glassShadow.style.transform !== shTransform) {
+        glassShadow.style.transform = shTransform;
+      }
+      if (glassShadow.style.left !== "0px") glassShadow.style.left = "0px";
+      if (glassShadow.style.top !== "0px") glassShadow.style.top = "0px";
       const outer = glassOuterShadow(root);
       const shadowCss = outer;
       if (glassShadow.style.boxShadow !== shadowCss) {
@@ -3696,8 +3921,9 @@ void main() {
     glassCover.style.borderRadius = "0px";
     const mobile = window.innerWidth <= 700 || GLASS_COARSE_POINTER;
     // 点按过渡期间降一档分辨率：手机 DPR 3 下像素量降到约 1/4
+    // 点按过渡期间降分辨率：触屏设备直接 1×，桌面保持 1.5×
     const dpr = tapLensActive
-      ? Math.min(1.5, glassRenderScale())
+      ? (GLASS_COARSE_POINTER ? 1 : Math.min(1.5, glassRenderScale()))
       : glassRenderScale();
     // r 角用“静止时”的半径（px），形变只拉伸/收缩边，不改变圆角大小
     const radius = Math.min(r.width, r.height) / 2;
@@ -3750,6 +3976,7 @@ void main() {
       baseHalfW: r.width / 2,
       baseHalfH: r.height / 2,
       baseRadius: radius,
+      frontSign: dir < 0 ? -1 : 1,
       dpr,
       blurRadiusPx: blurPx,
       edgeMapStartPx: radius * 0.3,
@@ -3761,6 +3988,7 @@ void main() {
   function revealGlassCover() {
     // 淡出回强调色的过程中，迟到的抓拍不能把画布又亮回来
     if (tapLensFading) return;
+    if (lensSealAt && lensSealKeepGlass) return;
     if (!glassActive || !glassTexture || !glassCover || !glassRenderer) return;
     const fill = indicator && indicator.firstElementChild;
     if (!fill) return;
@@ -3840,7 +4068,9 @@ void main() {
     sctx.fillStyle = glassPlaceholderColor(root, vc);
     sctx.fillRect(0, 0, 8, 8);
     glassRenderer.setImage(solid);
+    glassBoundImage = solid;
     glassRenderer.setShell(shellLayer.canvas);
+    glassBoundShell = shellLayer.canvas;
     glassShellCanvas = shellLayer.canvas;
     if (glassLastOverlay) glassRenderer.setOverlay(glassLastOverlay);
     glassTexture = solid;
@@ -3874,34 +4104,61 @@ void main() {
     if (vcRect.width < 4 || vcRect.height < 4 || tgRect.width < 4) return;
     const light = root.hasAttribute("glass-light");
     const scale = glassScale || 1;
-    const radius =
-      (parseFloat(getComputedStyle(root).getPropertyValue("--g-dock-radius")) || 30) * scale;
-    const shellLayer = buildDockShellLayer(tgRect, scale, radius, light);
-    if (!shellLayer) return;
-    // 半分辨率就够了：只有两块纯色
-    const w = Math.max(2, Math.round(vcRect.width / 2));
-    const h = Math.max(2, Math.round((w * vcRect.height) / vcRect.width));
-    const flat = document.createElement("canvas");
-    flat.width = w;
-    flat.height = h;
-    const fctx = flat.getContext("2d");
-    fctx.fillStyle = glassPlaceholderColor(root, vc);
-    fctx.fillRect(0, 0, w, h);
-    const dockColor = getComputedStyle(root)
-      .getPropertyValue("--g-dock-glass-surface")
-      .trim();
-    if (dockColor) {
-      const kx = w / vcRect.width;
-      const ky = h / vcRect.height;
-      const x = (tgRect.left - vcRect.left) * kx;
-      const y = (tgRect.top - vcRect.top) * ky;
-      const rw = tgRect.width * kx;
-      const rh = tgRect.height * ky;
-      fctx.save();
-      roundRectPath(fctx, x, y, rw, rh, Math.min(rw, rh) / 2);
-      fctx.fillStyle = dockColor;
-      fctx.fill();
-      fctx.restore();
+    const key = getGlassKey(root, vc);
+    const rectKey = [
+      Math.round(tgRect.left),
+      Math.round(tgRect.top),
+      Math.round(tgRect.width),
+      Math.round(tgRect.height),
+      Math.round(vcRect.width),
+      Math.round(vcRect.height),
+      light ? "L" : "D",
+      scale.toFixed(2),
+    ].join("|");
+    let flat;
+    let shellLayer;
+    const cached = tapFlatCache;
+    if (cached && cached.key === key && cached.rectKey === rectKey) {
+      // 同一页面 / 同一布局：复用上一点的纯色图与外壳，避免每次点按都重建
+      flat = cached.canvas;
+      shellLayer = { canvas: cached.shellCanvas, rect: cached.shellRect };
+    } else {
+      const radius =
+        (parseFloat(getComputedStyle(root).getPropertyValue("--g-dock-radius")) || 30) * scale;
+      shellLayer = buildDockShellLayer(tgRect, scale, radius, light);
+      if (!shellLayer) return;
+      // 半分辨率就够了：只有两块纯色
+      const w = Math.max(2, Math.round(vcRect.width / 2));
+      const h = Math.max(2, Math.round((w * vcRect.height) / vcRect.width));
+      flat = document.createElement("canvas");
+      flat.width = w;
+      flat.height = h;
+      const fctx = flat.getContext("2d");
+      fctx.fillStyle = glassPlaceholderColor(root, vc);
+      fctx.fillRect(0, 0, w, h);
+      const dockColor = getComputedStyle(root)
+        .getPropertyValue("--g-dock-glass-surface")
+        .trim();
+      if (dockColor) {
+        const kx = w / vcRect.width;
+        const ky = h / vcRect.height;
+        const x = (tgRect.left - vcRect.left) * kx;
+        const y = (tgRect.top - vcRect.top) * ky;
+        const rw = tgRect.width * kx;
+        const rh = tgRect.height * ky;
+        fctx.save();
+        roundRectPath(fctx, x, y, rw, rh, Math.min(rw, rh) / 2);
+        fctx.fillStyle = dockColor;
+        fctx.fill();
+        fctx.restore();
+      }
+      tapFlatCache = {
+        key,
+        rectKey,
+        canvas: flat,
+        shellCanvas: shellLayer.canvas,
+        shellRect: shellLayer.rect,
+      };
     }
     const previousTexture = glassTexture;
     const previousTextureKey = glassTextureKey;
@@ -3921,8 +4178,14 @@ void main() {
             shellRect: previousShellRect,
           }
         : null;
-    glassRenderer.setImage(flat);
-    glassRenderer.setShell(shellLayer.canvas);
+    if (glassBoundImage !== flat) {
+      glassRenderer.setImage(flat);
+      glassBoundImage = flat;
+    }
+    if (glassBoundShell !== shellLayer.canvas) {
+      glassRenderer.setShell(shellLayer.canvas);
+      glassBoundShell = shellLayer.canvas;
+    }
     glassShellCanvas = shellLayer.canvas;
     if (glassLastOverlay) glassRenderer.setOverlay(glassLastOverlay);
     glassFlatTexture = flat;
@@ -4062,15 +4325,35 @@ void main() {
       clearTimeout(glassOverlayRefreshTimer);
       glassOverlayRefreshTimer = 0;
     } else {
-      glassActive = false;
       clearTimeout(glassOverlayRefreshTimer);
       glassOverlayRefreshTimer = 0;
       stopGlassRetry();
-      if (glassCover) glassCover.style.opacity = "0";
-      if (glassShadow) glassShadow.style.opacity = "0";
-      fill.style.setProperty("background", "var(--g-lens-bg)");
-      fill.style.setProperty("-webkit-backdrop-filter", "none");
-      fill.style.setProperty("backdrop-filter", "none");
+      // 玻璃正显示着：让它和高亮块一起缩回并淡出，而不是瞬间消失。
+      // 镜片几何用同一段时间贴合到高亮块，避免边缘/尺寸对不上。
+      const glassShown =
+        glassActive && glassCover && (glassCover.style.opacity || "0") !== "0";
+      if (glassShown) {
+        fill.style.transition = FILL_RELEASE_TRANSITION;
+        fill.style.setProperty("background", "var(--g-lens-bg)");
+        fill.style.setProperty("-webkit-backdrop-filter", "none");
+        fill.style.setProperty("backdrop-filter", "none");
+        if (glassCover) {
+          glassCover.style.transition = COVER_FADE_TRANSITION;
+          glassCover.style.opacity = "0";
+        }
+        if (glassShadow) {
+          glassShadow.style.transition = COVER_FADE_TRANSITION;
+          glassShadow.style.opacity = "0";
+        }
+        startLensSeal(GROW_MS, true);
+      } else {
+        glassActive = false;
+        if (glassCover) glassCover.style.opacity = "0";
+        if (glassShadow) glassShadow.style.opacity = "0";
+        fill.style.setProperty("background", "var(--g-lens-bg)");
+        fill.style.setProperty("-webkit-backdrop-filter", "none");
+        fill.style.setProperty("backdrop-filter", "none");
+      }
       // 拖动期间被推迟的抓拍，松手后再补上；延后一点，避开吸附动画/页面渲染
       if (glassDirty) scheduleGlassCapture(500, true);
     }
@@ -4110,20 +4393,19 @@ void main() {
   // highlighter and the glass replacement area, so both regions tint together.
   function indicatorSpan() {
     if (!indicator || !indicator.isConnected) return null;
-    const t = getComputedStyle(indicator).transform;
-    const m = t && t.match(/matrix\(([^)]+)\)/);
-    const tx = m ? Number(m[1].split(",")[4]) : indicator.offsetLeft;
     const fill = indicator.firstElementChild;
-    const dx = fill ? fill.offsetLeft : 0;
-    const width = fill ? fill.offsetWidth : indicator.offsetWidth;
-    const height = fill ? fill.offsetHeight : indicator.offsetHeight;
-    return { x: tx + dx, w: width, rad: height / 2 };
+    const host = indicator.parentElement;
+    if (!fill || !host) return null;
+    // 直接读矩形，避免 getComputedStyle(transform) + offsetWidth 引起的强制重排/样式计算
+    const hostRect = host.getBoundingClientRect();
+    const r = fill.getBoundingClientRect();
+    return { x: r.left - hostRect.left, w: r.width, rad: r.height / 2 };
   }
 
   // Match v1.1.1: clip the accent glyph to the rounded part of each tab covered
   // by the highlighter; the glass mask uses the same expanded fill geometry.
-  function syncTint(tabs) {
-    const span = indicatorSpan();
+  function syncTint(tabs, spanOverride) {
+    const span = spanOverride || indicatorSpan();
     if (!span || !tabs || !tabs.length) return;
     tabs.forEach((tab) => {
       const tint = tab.querySelector(":scope > .glass-tint");
@@ -4146,8 +4428,11 @@ void main() {
     const deadline = performance.now() + ms;
     const step = () => {
       if (!tabs[0] || !tabs[0].isConnected) return;
-      syncTint(tabs);
-      if (glassActive && !tapLensActive) renderGlassCover();
+      // 点按玻璃期间由镜片循环统一做裁切 + 渲染（共用一次布局读取）
+      if (!tapLensActive) {
+        syncTint(tabs);
+        if (glassActive) renderGlassCover();
+      }
       if (performance.now() < deadline) hoverRaf = requestAnimationFrame(step);
     };
     hoverRaf = requestAnimationFrame(step);
@@ -4261,8 +4546,9 @@ void main() {
         // 按下的不是当前高亮那格：先把高亮滑过去，再开始跟手
         const cur = tabs.findIndex((t) => t.hasAttribute("data-glass-active"));
         const pressedIdx = tabs.indexOf(pressedTab);
-        if (pressedIdx !== -1 && pressedIdx !== cur) {
-          indicator.style.transition = IND_TRANSITION;
+        const willSlide = pressedIdx !== -1 && pressedIdx !== cur;
+        if (willSlide) {
+          indicator.style.transition = IND_TRANSITION_TAP;
           indicator.style.transform = `translate(${pressedTab.offsetLeft}px, ${pressedTab.offsetTop}px)`;
           // 高亮块一开始移动就接管成玻璃（拖动 / 长按会随后接手）
           beginTapLens();
@@ -4271,7 +4557,7 @@ void main() {
               state.settled = true;
               indicator.style.transition = "none";
             },
-            reduceMotion ? 0 : MOVE_MS
+            reduceMotion ? 0 : MOVE_MS_TAP
           );
         } else {
           state.settled = true;
@@ -4285,7 +4571,10 @@ void main() {
         }
         armDwell(state, pressedIdx);
         // 高亮块滑向按下位置的过程中，颜色跟着一起变
-        trackHover(tabs, reduceMotion ? 100 : MOVE_MS + 160);
+        trackHover(
+          tabs,
+          reduceMotion ? 100 : (willSlide ? MOVE_MS_TAP : MOVE_MS) + 160
+        );
       },
       { passive: true }
     );
@@ -4353,12 +4642,14 @@ void main() {
 
       // 松手：高亮块缩回原大小 + 吸到最近一格，两个动画同时跑
       setLensGrow(state.tabs, false);
-      indicator.style.transition = IND_TRANSITION;
-      indicator.style.transform = `translate(${target.offsetLeft}px, ${target.offsetTop}px)`;
-      snapUntil = Date.now() + MOVE_MS + 400;
       const moved =
         Math.abs(ev.clientX - state.startX) > 4 ||
         Math.abs(ev.clientY - state.startY) > 4;
+      // 点按切换用慢 30% 的横向移动；拖动吸附保持原速度
+      const moveMs = moved ? MOVE_MS : MOVE_MS_TAP;
+      indicator.style.transition = moved ? IND_TRANSITION : IND_TRANSITION_TAP;
+      indicator.style.transform = `translate(${target.offsetLeft}px, ${target.offsetTop}px)`;
+      snapUntil = Date.now() + moveMs + 400;
       // 点按别的图标（不是拖动）：吸附位移期间把高亮块接管成玻璃
       if (!moved && idx !== prevActiveIdx && !tapLensActive) {
         tapLensTargetIdx = -1;
@@ -4786,7 +5077,7 @@ void main() {
         "border-radius:999px",
         "background:var(--g-lens-bg)",
         "box-shadow:var(--g-lens-shadow)",
-        `transition:left ${GROW_MS}ms cubic-bezier(.32,.72,0,1), right ${GROW_MS}ms cubic-bezier(.32,.72,0,1), top ${GROW_MS}ms cubic-bezier(.32,.72,0,1), bottom ${GROW_MS}ms cubic-bezier(.32,.72,0,1)`,
+        `transition:${FILL_GROW_TRANSITION}`,
         "will-change:left, right, top, bottom",
       ].join(";");
       indicator.appendChild(fill);
@@ -4822,6 +5113,8 @@ void main() {
         idx === tapLensTargetIdx &&
         performance.now() - tapLensTargetAt < 2500;
       if (tapped) tapLensTargetIdx = -1;
+      // 页面切换 / 左右滑用默认速度；点按横向移动的速度由 finish / pointerdown 单独设置
+      indicator.style.transition = IND_TRANSITION;
       indicator.style.transform = transformStyle;
       if (tapped) beginTapLens();
     }
@@ -5220,9 +5513,10 @@ void main() {
   const fastTick = () => {
     rafId = 0;
     // 全量 refresh 要遍历多层 shadow DOM（侧栏 / 标题 / 胶囊 / 底栏），
-    // 切页后的补刷限流到约 60ms 一次：既能赶在标题画出前隐藏，又不会每帧都跑。
+    // 切页后的补刷限流：平时 55ms，点按玻璃动画期间放宽到 140ms，
+    // 避免和 WebGL 渲染抢主线程。
     const now = performance.now();
-    if (now - fastLastRunAt >= 55) {
+    if (now - fastLastRunAt >= (tapLensActive ? 140 : 55)) {
       fastLastRunAt = now;
       safeRefresh();
     }
